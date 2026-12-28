@@ -1,0 +1,40 @@
+{
+  "name": "opencode-pascal-web-auth",
+  "version": "0.1.0",
+  "description": "Pascal Editor's web chat models (GPT, Claude, Gemini, GLM, Kimi, DeepSeek, Grok, Ergo) for OpenCode and magpie, through the editor's scene assistant endpoint and a signed-in session cookie",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": "./index.mjs",
+  "files": [
+    "index.mjs",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "opencode",
+    "opencode-plugin",
+    "pascal"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/binyouo/magpie-pascal-web.git"
+  },
+  "homepage": "https://github.com/binyouo/magpie-pascal-web#readme",
+  "bugs": {
+    "url": "https://github.com/binyouo/magpie-pascal-web/issues"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test index.test.mjs"
+  },
+  "magpie": {
+    "name": "Pascal Web",
+    "icon": "https://editor.pascal.app/favicon.ico",
+    "maxConcurrency": 3
+  }
+}
