@@ -49,6 +49,9 @@ const MODELS = {
 }
 
 const EFFORTS = new Set(["low", "medium", "high", "xhigh", "max", "off"])
+// The levels a thinking model is listed with. A model listed with none is taken
+// by magpie to go no higher than "high", so "max" was sent as "high".
+const LEVELS = ["none", "low", "medium", "high", "xhigh", "max"]
 // OpenAI's names for efforts the endpoint spells differently.
 const EFFORT_ALIASES = { none: "off", minimal: "low" }
 
@@ -69,6 +72,7 @@ function row(id, m) {
     name: m?.name ?? id,
     limit: { context: m?.context ?? 0, output: 0 },
     reasoning,
+    variants: reasoning ? Object.fromEntries(LEVELS.map((e) => [e, { reasoningEffort: e }])) : {},
     // tools work by prompt-level emulation (```json action``` blocks): see
     // toolInstruction / parseToolCalls below
     tool_call: true,

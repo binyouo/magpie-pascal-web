@@ -329,6 +329,9 @@ test("provider.models lists all sixteen models", async () => {
   const rows = await plugin.provider.models({ models: {} })
   assert.equal(Object.keys(rows).length, 16)
   assert.ok(rows["gemini-helium"])
+  // without its levels listed, magpie sent "max" as "high"
+  assert.deepEqual(rows["claude-fable-5-2"].variants.max, { reasoningEffort: "max" })
+  assert.deepEqual(rows["deepseek-v4-pro"].variants, {})
   assert.equal(Object.keys(MODELS).length, 16)
   assert.equal(Object.keys(modelRows()).length, 16)
 })
