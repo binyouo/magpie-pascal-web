@@ -13,7 +13,11 @@
 // ends with finishReason "tool-calls" and no text: those tools run in the open
 // editor tab and are not reachable from here, so the reply says so.
 
-import { createHash } from "node:crypto"
+import { createDecipheriv, createHash, pbkdf2Sync } from "node:crypto"
+import { execFileSync } from "node:child_process"
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
 
 const ID = "pascal-web"
 const SITE = "https://editor.pascal.app"
@@ -50,6 +54,10 @@ const EFFORT_ALIASES = { none: "off", minimal: "low" }
 
 // The site refuses a request body over about 4.5 MB (413), images included.
 const MAX_BODY_BYTES = 4_400_000
+
+// A model can run away and write calls until its output limit: Gemini once made
+// 836 in one reply, all of which the agent ran. A reply is ended at this many.
+const MAX_CALLS = 20
 
 const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v)
 
@@ -114,6 +122,258 @@ function cookieHeader(cookie) {
   if (!s) return ""
   if (s.includes("=")) return s.includes(`${COOKIE_NAME}=`) ? s : `${COOKIE_NAME}=${s}`
   return `${COOKIE_NAME}=${s}`
+}
+
+// ---- the browser's signed-in session -----------------------------------------
+// The editor's session cookie lives in the browser's cookie store (Chrome and
+// its Chromium siblings). Reading it means no DevTools copy-paste: the store
+// is copied to a temp file, its key comes from the login Keychain on macOS
+// ("<Browser> Safe Storage") or the well-known "peanuts" password on Linux,
+// and the AES-CBC blob is decrypted (Chrome 130+ prefixes sha256(host)).
+const BROWSERS = [
+  { id: "chrome", name: "Chrome", darwin: "Google/Chrome", linux: "google-chrome", keychain: "Chrome" },
+  { id: "chromium", name: "Chromium", darwin: "Chromium", linux: "chromium", keychain: "Chromium" },
+  { id: "edge", name: "Edge", darwin: "Microsoft Edge", linux: "microsoft-edge", keychain: "Microsoft Edge" },
+  { id: "brave", name: "Brave", darwin: "BraveSoftware/Brave-Browser", linux: "BraveSoftware/Brave-Browser", keychain: "Brave" },
+  { id: "arc", name: "Arc", darwin: "Arc", linux: "", keychain: "Arc" },
+  { id: "vivaldi", name: "Vivaldi", darwin: "Vivaldi", linux: "vivaldi", keychain: "Vivaldi" },
+]
+
+function browserRoots({ platform = process.platform, home = os.homedir() } = {}) {
+  const out = []
+  for (const b of BROWSERS) {
+    if (platform === "darwin") {
+      if (b.darwin) out.push({ ...b, root: path.join(home, "Library", "Application Support", b.darwin) })
+    } else if (platform === "linux") {
+      if (b.linux) out.push({ ...b, root: path.join(home, ".config", b.linux) })
+    }
+  }
+  return out
+}
+
+function browserKey(browser, platform = process.platform) {
+  if (platform === "darwin") {
+    const pw = execFileSync(
+      "security",
+      ["find-generic-password", "-w", "-a", browser.keychain, "-s", `${browser.keychain} Safe Storage`],
+      { encoding: "utf8", timeout: 15000, stdio: ["ignore", "pipe", "ignore"] },
+    ).trim()
+    return pbkdf2Sync(pw, "saltysalt", 1003, 16, "sha1")
+  }
+  if (platform === "linux") return pbkdf2Sync("peanuts", "saltysalt", 1, 16, "sha1")
+  throw new Error("reading the browser's cookie store is supported on macOS and Linux; paste the session cookie instead")
+}
+
+function decryptCookie(encHex, host, key, metaVersion = 0) {
+  const enc = Buffer.from(String(encHex ?? ""), "hex")
+  if (!enc.length) return ""
+  if (enc.length < 3 || enc[0] !== 0x76 || enc[1] !== 0x31 || (enc[2] !== 0x30 && enc[2] !== 0x31)) {
+    // A very old store kept the value in plain text.
+    return enc.toString("utf8")
+  }
+  if (!key) return ""
+  let out
+  try {
+    const d = createDecipheriv("aes-128-cbc", key, Buffer.alloc(16, 0x20))
+    out = Buffer.concat([d.update(enc.subarray(3)), d.final()])
+  } catch {
+    return ""
+  }
+  if (metaVersion >= 24) {
+    const h = createHash("sha256").update(host).digest()
+    if (out.length > 32 && out.subarray(0, 32).equals(h)) out = out.subarray(32)
+  }
+  return out.toString("utf8")
+}
+
+async function sqliteAll(file, sql) {
+  const drivers = process.versions?.bun ? ["bun:sqlite", "node:sqlite"] : ["node:sqlite", "bun:sqlite"]
+  for (const name of drivers) {
+    let mod
+    try {
+      mod = await import(name)
+    } catch {
+      continue
+    }
+    if (name === "node:sqlite") {
+      const db = new mod.DatabaseSync(file, { readOnly: true })
+      try {
+        return db.prepare(sql).all()
+      } finally {
+        db.close()
+      }
+    }
+    const db = new mod.Database(file, { readonly: true })
+    try {
+      return db.query(sql).all()
+    } finally {
+      db.close()
+    }
+  }
+  const out = execFileSync("sqlite3", ["-json", file, sql], { encoding: "utf8", timeout: 10000 })
+  return out.trim() ? JSON.parse(out) : []
+}
+
+// Chrome's timestamps are microseconds since 1601-01-01 UTC.
+const chromeTimeMs = (us) => Math.round(Number(us) / 1000 - 11644473600000)
+
+async function browserCookieCandidates({ platform = process.platform, home = os.homedir(), keyOf = browserKey, now = Date.now() } = {}) {
+  const candidates = []
+  for (const b of browserRoots({ platform, home })) {
+    let entries
+    try {
+      entries = fs.readdirSync(b.root, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    const profiles = entries
+      .filter((e) => e.isDirectory() && (e.name === "Default" || /^Profile \d+$/.test(e.name)))
+      .map((e) => e.name)
+    let key
+    let keyRead = false
+    for (const profile of profiles) {
+      const dir = path.join(b.root, profile)
+      const dbPath = [path.join(dir, "Network", "Cookies"), path.join(dir, "Cookies")].find((p) => fs.existsSync(p))
+      if (!dbPath) continue
+      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pascal-cookie-"))
+      try {
+        const copy = path.join(tmp, "Cookies")
+        fs.copyFileSync(dbPath, copy)
+        for (const ext of ["-journal", "-wal"]) {
+          if (fs.existsSync(dbPath + ext)) fs.copyFileSync(dbPath + ext, copy + ext)
+        }
+        const versionRow = (await sqliteAll(copy, "SELECT value FROM meta WHERE key = 'version'")).at(0)
+        const metaVersion = Number(versionRow?.value ?? 0)
+        const rows = await sqliteAll(
+          copy,
+          `SELECT host_key, value, hex(encrypted_value) AS enc, CAST(expires_utc AS TEXT) AS expires_utc, CAST(last_update_utc AS TEXT) AS last_update_utc FROM cookies WHERE name = '${COOKIE_NAME}' AND host_key IN ('editor.pascal.app', '.editor.pascal.app')`,
+        )
+        for (const row of rows) {
+          const expires = Number(row.expires_utc) || 0
+          if (expires > 0 && chromeTimeMs(expires) <= now) continue
+          if (!keyRead) {
+            keyRead = true
+            try {
+              key = keyOf(b, platform)
+            } catch {
+              key = null
+            }
+          }
+          const value = row.value || decryptCookie(row.enc, row.host_key, key, metaVersion)
+          if (!value) continue
+          candidates.push({ browser: b.name, profile, value, updated: Number(row.last_update_utc) || 0 })
+        }
+      } catch {
+        // an unreadable profile is just not the one
+      } finally {
+        fs.rmSync(tmp, { recursive: true, force: true })
+      }
+    }
+  }
+  candidates.sort((a, b) => b.updated - a.updated)
+  return candidates
+}
+
+async function browserProjects(fetchImpl, header) {
+  const res = await fetchImpl(`${SITE}/api/projects`, {
+    headers: { cookie: header, accept: "application/json" },
+    signal: AbortSignal.timeout(15000),
+  })
+  if (!res.ok) throw new Error(`Pascal answered HTTP ${res.status} listing projects`)
+  const body = await res.json().catch(() => null)
+  return Array.isArray(body?.projects) ? body.projects : []
+}
+
+async function ensureProject(fetchImpl, header, preferredProjectId) {
+  const projects = await browserProjects(fetchImpl, header)
+  const idOf = (p) => p?.projectId || p?.id
+  const picked = (preferredProjectId && projects.find((p) => idOf(p) === preferredProjectId)) || projects[0]
+  if (picked) return { projectId: idOf(picked), projectName: picked.name || idOf(picked) }
+  // The chat endpoint works on a project, and a fresh account has none yet:
+  // create one the way the editor's "new project" does.
+  const res = await fetchImpl(`${SITE}/api/projects`, {
+    method: "POST",
+    headers: {
+      cookie: header,
+      accept: "application/json",
+      "content-type": "application/json",
+      origin: SITE,
+      referer: `${SITE}/`,
+    },
+    body: JSON.stringify({ name: "Magpie" }),
+    signal: AbortSignal.timeout(15000),
+  })
+  if (!res.ok) throw new Error(`Pascal answered HTTP ${res.status} creating a project`)
+  const body = await res.json().catch(() => null)
+  const project = body?.project ?? body
+  const id = idOf(project)
+  if (!id) throw new Error("Pascal created no project")
+  return { projectId: id, projectName: project.name || "Magpie" }
+}
+
+// sameAccount tells whether a browser sign-in belongs to the saved account. An
+// account saved without a user id is known by its email, or by its project
+// being among the user's own (its "email" may be just a label).
+async function sameAccount(fetchImpl, header, user, { userId, email, projectId }) {
+  if (userId) return user.id === userId
+  if (email && typeof user.email === "string" && user.email.toLowerCase() === email.toLowerCase()) return true
+  if (!projectId) return false
+  const projects = await browserProjects(fetchImpl, header).catch(() => [])
+  return projects.some((p) => p?.projectId === projectId || p?.id === projectId)
+}
+
+async function browserSession(
+  fetchImpl,
+  { platform = process.platform, home = os.homedir(), keyOf = browserKey, now = Date.now, preferredProjectId = "", expect } = {},
+) {
+  const candidates = await browserCookieCandidates({ platform, home, keyOf, now })
+  if (!candidates.length) {
+    throw new Error(
+      "No editor.pascal.app sign-in was found in Chrome / Chromium / Edge / Brave / Arc / Vivaldi on this computer; sign in there once and try again",
+    )
+  }
+  let lastError = ""
+  const tried = new Set()
+  for (const c of candidates) {
+    if (tried.has(c.value)) continue
+    tried.add(c.value)
+    const header = cookieHeader(c.value)
+    let res
+    try {
+      res = await fetchImpl(`${SITE}/api/auth/get-session`, {
+        headers: { cookie: header, accept: "application/json" },
+        signal: AbortSignal.timeout(15000),
+      })
+    } catch (e) {
+      lastError = e?.cause?.code || e?.message || "network error"
+      continue
+    }
+    if (!res.ok) {
+      lastError = `HTTP ${res.status}`
+      await res.body?.cancel?.().catch(() => {})
+      continue
+    }
+    const session = await res.json().catch(() => null)
+    const user = session?.user
+    if (!user) {
+      lastError = "the browser's sign-in has expired"
+      continue
+    }
+    if (expect && !(await sameAccount(fetchImpl, header, user, expect))) {
+      lastError = "the browser is signed in to another Pascal account"
+      continue
+    }
+    const project = await ensureProject(fetchImpl, header, preferredProjectId)
+    return {
+      cookie: c.value,
+      browser: c.browser,
+      profile: c.profile,
+      email: typeof user.email === "string" ? user.email : typeof user.name === "string" ? user.name : "",
+      userId: typeof user.id === "string" ? user.id : "",
+      ...project,
+    }
+  }
+  throw new Error(`Pascal did not accept the browser's sign-in (${lastError || "unknown error"}); sign in again in the browser`)
 }
 
 // ---- the scene hint ---------------------------------------------------------
@@ -522,6 +782,8 @@ function toolStream(emitText, emitCall, known) {
     finish() {
       run(true)
     },
+    // whether a call has begun and isn't complete
+    midCall: () => scan !== null,
   }
 }
 
@@ -538,8 +800,9 @@ function parseToolCalls(text, known) {
     known,
   )
   splitter.push(String(text ?? ""))
+  const midCall = splitter.midCall()
   splitter.finish()
-  return { calls, cleanText: clean.trim() }
+  return { calls, cleanText: clean.trim(), midCall }
 }
 
 function toolCallId() {
@@ -592,8 +855,11 @@ function requestPayload(body, projectId, hint) {
 const DEFUSED_NOTE =
   "Links in this conversation are spelled hxxps or hxxp only because of how it is transmitted. They are ordinary, working https and http links: use them as such and don't mention the spelling."
 
+// A "hxxp://" that was already in the text gets one more x, so that restoreUrls
+// gives back exactly what was there.
 function defuseUrls(payload) {
-  const fix = (t) => String(t).replace(/\bhttps?:\/\//gi, (m) => (m.toLowerCase().startsWith("https") ? "hxxps://" : "hxxp://"))
+  const fix = (t) =>
+    String(t).replace(/\bh(tt|x{2,})p(s?):\/\//gi, (_, mid, s) => `h${/^x/i.test(mid) ? `${mid}x` : "xx"}p${s.toLowerCase()}://`)
   return {
     ...payload,
     messages: payload.messages.map((m) => ({
@@ -615,9 +881,7 @@ function restoreCall(call) {
 
 // restoreUrls undoes defuseUrls on a reply, so the user sees normal links.
 function restoreUrls(text) {
-  return String(text)
-    .replace(/\bhxxps:\/\//gi, "https://")
-    .replace(/\bhxxp:\/\//gi, "http://")
+  return String(text).replace(/\bh(x{2,})p(s?):\/\//gi, (_, x, s) => `h${x.length > 2 ? x.slice(1) : "tt"}p${s.toLowerCase()}://`)
 }
 
 // ---- the SSE stream ---------------------------------------------------------
@@ -668,6 +932,10 @@ async function* sseEvents(reader) {
   }
 }
 
+// Pascal books the credits after the model has finished; when that fails, it
+// reports an error although the whole reply has been sent.
+const isBookingError = (text) => /usage could not be saved/i.test(text)
+
 const errorTextOf = (ev) => (typeof ev.errorText === "string" && ev.errorText ? ev.errorText : "Pascal returned an error")
 
 // finishOf maps the endpoint's finish reason to OpenAI's.
@@ -684,6 +952,28 @@ function errorResponse(status, message, extra = {}, headers = {}) {
   })
 }
 
+// tooLong guesses whether a request is over the model's context window. Pascal
+// says only "An error occurred." then, and a 502 would have the same megabytes
+// sent again and again. Code and JSON run at about 2.7 bytes a token.
+function tooLong(payload) {
+  const context = MODELS[payload.modelId]?.context
+  if (!context) return false
+  let bytes = 0
+  for (const m of payload.messages) for (const p of m.parts) if (p.type === "text") bytes += Buffer.byteLength(p.text)
+  return bytes / 3 > context * 0.9
+}
+
+// turnError answers for a turn the endpoint refused or broke off.
+function turnError(error, payload) {
+  if (/^an error occurred\.?$/i.test(error.trim()) && tooLong(payload)) {
+    return errorResponse(400, "Pascal: the conversation is probably longer than the model's context window; compact it or start a new one", {
+      type: "invalid_request_error",
+      code: "context_length_exceeded",
+    })
+  }
+  return errorResponse(502, `Pascal: ${error}`)
+}
+
 // summarize folds the scene endpoint's events into what a chat reply needs.
 function summarize(events) {
   let text = ""
@@ -692,6 +982,7 @@ function summarize(events) {
   let usage = null
   let finish = null
   let error = null
+  let complete = false
   for (const ev of events) {
     if (!isObject(ev)) continue
     switch (ev.type) {
@@ -702,6 +993,7 @@ function summarize(events) {
         if (typeof ev.delta === "string") reasoning += ev.delta
         break
       case "finish":
+        complete = true
         if (typeof ev.finishReason === "string") finish = ev.finishReason
         break
       case "tool-input-available":
@@ -711,10 +1003,12 @@ function summarize(events) {
         if (isObject(ev.data?.usage)) usage = ev.data.usage
         break
       case "data-invocation-summary":
+        complete = true
         if (typeof ev.data?.finishReason === "string") finish = ev.data.finishReason
         break
       case "error":
-        error = errorTextOf(ev)
+        // an error after the end of the reply takes nothing from it
+        if (!complete) error = errorTextOf(ev)
         break
       default:
         break
@@ -754,16 +1048,17 @@ function completionId() {
 // tools the request offered.
 function openaiCompletion(events, model, opts = {}) {
   const s = summarize(events)
-  let content = restoreUrls(s.text)
+  const restore = opts.defused === false ? (t) => t : restoreUrls
+  let content = restore(s.text)
   let calls = []
   if (opts.withTools) {
     const parsed = parseToolCalls(content, opts.known)
-    calls = parsed.calls
+    calls = parsed.calls.slice(0, MAX_CALLS)
     content = parsed.cleanText
   }
   if (!content && !calls.length && s.tools.length) content = toolNote(s.tools)
   const message = { role: "assistant", content: calls.length ? content || null : content }
-  if (s.reasoning) message.reasoning_content = restoreUrls(s.reasoning)
+  if (s.reasoning) message.reasoning_content = restore(s.reasoning)
   if (calls.length) message.tool_calls = openaiToolCalls(calls)
   return {
     id: completionId(),
@@ -771,7 +1066,7 @@ function openaiCompletion(events, model, opts = {}) {
     created: Math.floor(Date.now() / 1000),
     model,
     choices: [{ index: 0, message, finish_reason: calls.length ? "tool_calls" : finishOf(s.finish) }],
-    usage: usageOf(s.usage),
+    ...(s.usage ? { usage: usageOf(s.usage) } : {}),
   }
 }
 
@@ -837,6 +1132,7 @@ function openaiStream({ head, next, events, reader, model, withTools, known, def
           })}\n\n`,
         )
       let emitted = false
+      let runaway = false
       let callCount = 0
       let carry = ""
       const flushCarry = () => {
@@ -844,18 +1140,20 @@ function openaiStream({ head, next, events, reader, model, withTools, known, def
         carry = ""
       }
       const say = (text) => {
-        if (!text) return
+        if (!text || runaway) return
         emitted = true
         if (!defused) return send({ content: text })
         // hold back what may be the start of a defused link, so one split
         // across deltas still comes back whole
         carry += text
-        const tail = carry.match(/h(?:x(?:x(?:ps?(?::\/?)?)?)?)?$/i)?.[0].length ?? 0
+        const tail = carry.match(/h(?:x+(?:ps?(?::\/?)?)?)?$/i)?.[0].length ?? 0
         const out = carry.slice(0, carry.length - tail)
         carry = carry.slice(out.length)
         if (out) send({ content: restoreUrls(out) })
       }
       const call = (c) => {
+        if (callCount >= MAX_CALLS) runaway = true
+        if (runaway) return
         flushCarry()
         const [tc] = openaiToolCalls([defused ? restoreCall(c) : c])
         const index = callCount++
@@ -881,21 +1179,30 @@ function openaiStream({ head, next, events, reader, model, withTools, known, def
           } else if (ev.type === "data-credits" && isObject(ev.data?.usage)) {
             usage = ev.data.usage
           } else if (ev.type === "finish" || ev.type === "data-invocation-summary") {
-            complete = true
+            if (!error) complete = true
             finish = ev.finishReason ?? ev.data?.finishReason ?? finish
           } else if (ev.type === "[DONE]") {
             complete = true
-          } else if (ev.type === "error") {
-            error = errorTextOf(ev)
+          } else if (ev.type === "error" && !complete) {
+            // an error after the end of the reply takes nothing from it
+            const text = errorTextOf(ev)
+            const whole = (emitted || callCount) && !splitter?.midCall()
+            if (whole && isBookingError(text)) complete = true
+            else error = text
           }
         }
         try {
           head.forEach(take)
-          for (let r = await next; !r.done && !closed; r = await events.next()) take(r.value)
+          for (let r = await next; !r.done && !closed && !runaway; r = await events.next()) take(r.value)
         } catch (e) {
-          error = e?.message || "stream error"
+          if (!complete) error = e?.message || "stream error"
         }
         if (closed) return
+        if (runaway) {
+          complete = true
+          error = null
+          reader.cancel().catch(() => {})
+        }
         if (!error && !complete) error = "the reply broke off before it was finished"
         splitter?.finish()
         flushCarry()
@@ -903,7 +1210,7 @@ function openaiStream({ head, next, events, reader, model, withTools, known, def
           raw(`data: ${JSON.stringify({ error: { message: `Pascal: ${error}`, type: "api_error" } })}\n\n`)
         } else {
           if (!emitted && !callCount && sceneTools.length) send({ content: toolNote(sceneTools) })
-          send({}, callCount ? "tool_calls" : finishOf(finish), usageOf(usage))
+          send({}, callCount ? "tool_calls" : finishOf(finish), usage ? usageOf(usage) : undefined)
         }
         raw("data: [DONE]\n\n")
         stop()
@@ -927,7 +1234,47 @@ function openaiStream({ head, next, events, reader, model, withTools, known, def
 
 // ---- the plugin -------------------------------------------------------------
 
-function createPlugin({ fetchImpl = globalThis.fetch, peekMs = 1500, heartbeatMs = 10000 } = {}) {
+function createPlugin({ fetchImpl = globalThis.fetch, peekMs = 1500, heartbeatMs = 10000, client, browser = {} } = {}) {
+  // A session cookie read from the browser can go stale while the browser is
+  // signed in again. When Pascal turns the saved cookie away, read the browser
+  // again and save the fresh cookie over this account, but only when it is the
+  // same account's. Returns the new auth, or null when there is nothing new.
+  async function renewFromBrowser(auth) {
+    const meta = auth?.metadata ?? {}
+    let s
+    try {
+      s = await browserSession(fetchImpl, {
+        ...browser,
+        preferredProjectId: projectOf(auth),
+        expect: { userId: meta.userId, email: meta.email, projectId: projectOf(auth) },
+      })
+    } catch {
+      return null
+    }
+    if (s.cookie === keyOf(auth) && s.projectId === projectOf(auth)) return null
+    // magpie replaces the whole entry, so what it already holds is kept
+    const next = {
+      ...auth,
+      type: "api",
+      key: s.cookie,
+      metadata: {
+        ...meta,
+        projectId: s.projectId,
+        ...(s.projectName ? { projectName: s.projectName } : {}),
+        email: meta.email || s.email || s.projectName || s.projectId,
+        ...(s.userId ? { userId: s.userId } : {}),
+        browser: s.browser,
+      },
+    }
+    if (typeof client?.auth?.set === "function") {
+      try {
+        await client.auth.set({ path: { id: ID }, body: next })
+      } catch {
+        // the request still retries with the fresh cookie from memory
+      }
+    }
+    return next
+  }
   // The scene is read only for chats without tools: an agent's turn has no use
   // for it, and a scene that changes would cost it its prompt cache. A short
   // cache keeps quick follow-ups from paying the read again, and a scene that
@@ -944,7 +1291,7 @@ function createPlugin({ fetchImpl = globalThis.fetch, peekMs = 1500, heartbeatMs
     return hint
   }
 
-  // Conversations the endpoint refused over a connector link. The link stays in
+  // Chats without tools that the endpoint refused over a connector link. The link stays in
   // the history, so later turns go out defused right away instead of being
   // refused and uploaded again.
   const refused = new Set()
@@ -969,6 +1316,34 @@ function createPlugin({ fetchImpl = globalThis.fetch, peekMs = 1500, heartbeatMs
       provider: ID,
       keysUrl: `${SITE}/settings`,
       methods: [
+        {
+          type: "api",
+          keyless: true,
+          label: "从本机浏览器读取 Pascal 登录（Chrome / Chromium / Edge / Brave / Arc / Vivaldi）",
+          labels: { zh: "从本机浏览器读取 Pascal 登录（自动）" },
+          placeholder: "点一下就行",
+          async authorize(inputs, ctx) {
+            try {
+              const s = await browserSession(fetchImpl, {
+                ...browser,
+                preferredProjectId: ctx?.account?.metadata?.projectId,
+              })
+              return {
+                type: "success",
+                key: s.cookie,
+                metadata: {
+                  projectId: s.projectId,
+                  ...(s.projectName ? { projectName: s.projectName } : {}),
+                  email: s.email || s.projectName || s.projectId,
+                  ...(s.userId ? { userId: s.userId } : {}),
+                  browser: s.browser,
+                },
+              }
+            } catch (e) {
+              return { type: "failed", error: e?.message || String(e) }
+            }
+          },
+        },
         {
           type: "api",
           label: "Pascal session cookie and project",
@@ -1044,11 +1419,11 @@ function createPlugin({ fetchImpl = globalThis.fetch, peekMs = 1500, heartbeatMs
       ],
 
       async loader(getAuth) {
-        const auth = await getAuth()
+        let auth = await getAuth()
         const cookie = keyOf(auth)
-        const projectId = projectOf(auth)
+        let projectId = projectOf(auth)
         if (!cookie || !projectId) return {}
-        const header = cookieHeader(cookie)
+        let header = cookieHeader(cookie)
         return {
           baseURL: `${SITE}/api/ai`,
           apiKey: cookie,
@@ -1065,7 +1440,7 @@ function createPlugin({ fetchImpl = globalThis.fetch, peekMs = 1500, heartbeatMs
             const withTools = tools.length > 0 && body?.tool_choice !== "none"
             const known = new Set(tools.map((t) => t.name))
             const hint = withTools ? undefined : await sceneHint(header, projectId)
-            const payload = requestPayload(body, projectId, hint)
+            let payload = requestPayload(body, projectId, hint)
             const postChat = (pl) =>
               fetchImpl(CHAT, {
                 method: "POST",
@@ -1074,10 +1449,28 @@ function createPlugin({ fetchImpl = globalThis.fetch, peekMs = 1500, heartbeatMs
                 signal: init?.signal,
               })
             const conversation = conversationKey(projectId, body)
-            let defused = refused.has(conversation)
+            // An agent's chat meets such a link sooner or later. Rewriting the
+            // history only then would cost it its whole prompt cache, so its
+            // links are sent defused from the first turn.
+            let defused = withTools || refused.has(conversation)
             let res
             try {
               res = await postChat(defused ? defuseUrls(payload) : payload)
+              if (res.status === 401 || res.status === 403) {
+                // The browser may have signed in again since this account was
+                // saved: read its cookie, save it over this account, retry once.
+                const renewed = await renewFromBrowser(auth)
+                if (renewed) {
+                  await res.body?.cancel?.().catch(() => {})
+                  auth = renewed
+                  header = cookieHeader(keyOf(renewed))
+                  if (projectOf(renewed) !== projectId) {
+                    projectId = projectOf(renewed)
+                    payload = requestPayload(body, projectId, undefined)
+                  }
+                  res = await postChat(defused ? defuseUrls(payload) : payload)
+                }
+              }
               if (res.status === 409 && !defused) {
                 // "private_chat_required": the text carries a connector link
                 // (GitHub, Google Drive/Docs, Dropbox …). Retry once with URL
@@ -1117,9 +1510,12 @@ function createPlugin({ fetchImpl = globalThis.fetch, peekMs = 1500, heartbeatMs
               } catch (e) {
                 return errorResponse(502, `Pascal: ${e?.message || "stream error"}`)
               }
-              const { error } = summarize(events)
-              if (error) return errorResponse(502, `Pascal: ${error}`)
-              return new Response(JSON.stringify(openaiCompletion(events, model, { withTools, known })), {
+              const { error, text } = summarize(events)
+              if (error) {
+                const whole = text.trim() && !(withTools && parseToolCalls(text, known).midCall)
+                if (!whole || !isBookingError(error)) return turnError(error, payload)
+              }
+              return new Response(JSON.stringify(openaiCompletion(events, model, { withTools, known, defused })), {
                 status: 200,
                 headers: { "content-type": "application/json" },
               })
@@ -1135,7 +1531,7 @@ function createPlugin({ fetchImpl = globalThis.fetch, peekMs = 1500, heartbeatMs
             }
             if (start.error) {
               reader.cancel().catch(() => {})
-              return errorResponse(502, `Pascal: ${start.error}`)
+              return turnError(start.error, payload)
             }
             return new Response(
               openaiStream({ ...start, events, reader, model, withTools, known, defused, heartbeatMs }),
@@ -1148,14 +1544,24 @@ function createPlugin({ fetchImpl = globalThis.fetch, peekMs = 1500, heartbeatMs
       async usage(getAuth) {
         const auth = await getAuth()
         const cookie = keyOf(auth)
-        const projectId = projectOf(auth)
+        let projectId = projectOf(auth)
         if (!cookie) return {}
-        let res
-        try {
-          res = await fetchImpl(`${CREDITS}?projectId=${encodeURIComponent(projectId)}`, {
-            headers: { cookie: cookieHeader(cookie), accept: "application/json" },
+        const readCredits = (h, pid) =>
+          fetchImpl(`${CREDITS}?projectId=${encodeURIComponent(pid)}`, {
+            headers: { cookie: h, accept: "application/json" },
             signal: AbortSignal.timeout(15000),
           })
+        let res
+        try {
+          res = await readCredits(cookieHeader(cookie), projectId)
+          if (res.status === 401 || res.status === 403) {
+            const renewed = await renewFromBrowser(auth)
+            if (renewed) {
+              await res.body?.cancel?.().catch(() => {})
+              projectId = projectOf(renewed)
+              res = await readCredits(cookieHeader(keyOf(renewed)), projectId)
+            }
+          }
         } catch (e) {
           return { error: `Pascal unreachable: ${e?.cause?.code || e?.message || "network error"}`, windows: [] }
         }
@@ -1192,13 +1598,18 @@ function createPlugin({ fetchImpl = globalThis.fetch, peekMs = 1500, heartbeatMs
 
 // The plugin is the only exported function: magpie calls every exported
 // function as a plugin, so tests reach the internals through this object.
-export const PascalWebPlugin = async () => createPlugin()
+export const PascalWebPlugin = async (input = {}) => createPlugin({ client: input?.client })
 export const _internal = {
   createPlugin,
+  COOKIE_NAME,
   row,
   modelRows,
   cleanCookie,
   cookieHeader,
+  decryptCookie,
+  browserCookieCandidates,
+  browserSession,
+  ensureProject,
   toUiMessages,
   requestPayload,
   defuseUrls,

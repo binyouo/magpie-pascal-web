@@ -1,8 +1,15 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import path from "node:path"
+import { createCipheriv, createHash, pbkdf2Sync } from "node:crypto"
+import { DatabaseSync } from "node:sqlite"
 import { PascalWebPlugin, _internal } from "./index.mjs"
 
-const { createPlugin, modelRows, cleanCookie, cookieHeader, toUiMessages, requestPayload, defuseUrls, restoreUrls, sceneSummary, fetchSceneHint, NO_TOOLS_NOTE, NO_BUILTIN_TOOLS_NOTE, toolsOf, toolInstruction, parseToolCalls, openaiCompletion, eventsOf, summarize, MODELS, SITE, CHAT } = _internal
+const { createPlugin, COOKIE_NAME, modelRows, cleanCookie, cookieHeader, decryptCookie, browserCookieCandidates, browserSession, toUiMessages, requestPayload, defuseUrls, restoreUrls, sceneSummary, fetchSceneHint, NO_TOOLS_NOTE, NO_BUILTIN_TOOLS_NOTE, toolsOf, toolInstruction, parseToolCalls, openaiCompletion, eventsOf, summarize, MODELS, SITE, CHAT } = _internal
+
+const manualMethod = (plugin) => plugin.auth.methods.find((m) => Array.isArray(m.prompts) && m.prompts.length)
 
 const COOKIE = "test-session-token-abc123"
 const PROJECT = "project_test123"
@@ -196,7 +203,7 @@ test("authorize checks the cookie against /api/credits and names the account", a
     throw new Error(`unexpected ${url}`)
   }
   const plugin = createPlugin({ fetchImpl })
-  const r = await plugin.auth.methods[0].authorize({ cookie: COOKIE, project: PROJECT })
+  const r = await manualMethod(plugin).authorize({ cookie: COOKIE, project: PROJECT })
   assert.equal(r.type, "success")
   assert.equal(r.key, COOKIE)
   assert.equal(r.metadata.projectId, PROJECT)
@@ -207,7 +214,7 @@ test("authorize checks the cookie against /api/credits and names the account", a
 
 test("authorize fails when the cookie is refused", async () => {
   const plugin = createPlugin({ fetchImpl: async () => jsonRes(401, { error: "unauthorized" }) })
-  const r = await plugin.auth.methods[0].authorize({ cookie: COOKIE, project: PROJECT })
+  const r = await manualMethod(plugin).authorize({ cookie: COOKIE, project: PROJECT })
   assert.equal(r.type, "failed")
   assert.match(r.error, /refused this session cookie/)
 })
@@ -673,9 +680,9 @@ test("a call cut off by the length limit is shown, not run", async () => {
   assert.equal(r.finish, "length")
 })
 
-// Tools used to get "hxxps://" in their arguments, and every later turn was
-// refused and uploaded twice.
-test("after a connector refusal, links are restored everywhere and later turns go out once", async () => {
+// Tools used to get "hxxps://" in their arguments, and the first connector link
+// had the turn refused and uploaded twice.
+test("an agent's connector links are never refused, and are restored everywhere", async () => {
   const bodies = []
   const fetchImpl = async (url, init) => {
     bodies.push(init.body)
@@ -688,9 +695,92 @@ test("after a connector refusal, links are restored everywhere and later turns g
   const first = await ask(null, { plugin, body })
   assert.equal(first.text.trim(), "See https://github.com/a.")
   assert.deepEqual(first.calls[0].args, { url: "https://github.com/a/b" })
-  assert.equal(bodies.length, 2)
+  assert.equal(bodies.length, 1)
   await ask(null, { plugin, body: { messages: [...body.messages, { role: "assistant", content: "ok" }, { role: "user", content: "go on" }] } })
-  assert.equal(bodies.length, 3)
+  assert.equal(bodies.length, 2)
+})
+
+// The first GitHub link used to rewrite the whole history: a full cache miss.
+test("a connector link turning up later leaves the start of an agent's prompt as it was", async () => {
+  const sent = []
+  const plugin = createPlugin({
+    peekMs: 20,
+    fetchImpl: async (url, init) => {
+      if (init.body.includes("https://github")) return jsonRes(409, { code: "private_chat_required" })
+      sent.push(JSON.parse(init.body).messages)
+      return sseRes(sse([td("ok"), DONE]))
+    },
+  })
+  const messages = [{ role: "system", content: "docs: https://example.com" }, { role: "user", content: "hi" }]
+  await ask(null, { plugin, body: { messages } })
+  await ask(null, { plugin, body: { messages: [...messages, { role: "assistant", content: "ok" }, { role: "user", content: "https://github.com/a/b" }] } })
+  assert.equal(sent.length, 2)
+  assert.deepEqual(sent[1].slice(0, sent[0].length), sent[0])
+})
+
+test("a hxxp link that was already in the text survives the round trip", async () => {
+  const text = "https://a.b hxxps://c.d http://e.f hxxp://g.h hxxxps://i.j"
+  const out = defuseUrls({ messages: [{ id: "m", parts: [{ type: "text", text }] }] }).messages[0].parts[0].text
+  assert.doesNotMatch(out, /http/)
+  assert.equal(restoreUrls(out), text)
+  assert.equal((await ask([...[...out].map(td), DONE])).text, text)
+})
+
+// Gemini once made 836 calls in one reply, and the agent ran them all.
+test("a reply that never stops calling tools is ended", async () => {
+  let cancelled = false
+  let n = 0
+  const enc = new TextEncoder()
+  const endless = () =>
+    sseRes(
+      new ReadableStream({
+        pull(c) {
+          c.enqueue(enc.encode(`data: ${JSON.stringify(td(`${block({ tool: "write", parameters: { n: n++ } })}\n`))}\n\n`))
+        },
+        cancel() {
+          cancelled = true
+        },
+      }),
+    )
+  const r = await ask(endless)
+  assert.equal(r.calls.length, 20)
+  assert.equal(r.finish, "tool_calls")
+  assert.equal(r.error, null)
+  assert.ok(cancelled)
+  assert.ok(n < 100)
+  const many = Array.from({ length: 50 }, (_, i) => td(`${block({ tool: "write", parameters: { i } })}\n`))
+  const whole = await ask([...many, DONE], { body: { stream: false } })
+  assert.equal(JSON.parse(whole.raw).choices[0].message.tool_calls.length, 20)
+})
+
+// The whole reply had arrived, and was thrown away.
+test("an error in booking the credits doesn't spoil a finished reply", async () => {
+  const unsaved = { type: "error", errorText: "Resource usage could not be saved" }
+  const callText = td(block({ tool: "write", parameters: { a: 1 } }))
+  for (const tail of [[DONE, unsaved], [unsaved]]) {
+    const text = await ask([td("done"), ...tail])
+    assert.equal(text.error, null)
+    assert.equal(text.finish, "stop")
+    const call = await ask([callText, ...tail])
+    assert.equal(call.error, null)
+    assert.equal(call.finish, "tool_calls")
+    assert.equal((await ask([td("done"), ...tail], { body: { stream: false } })).status, 200)
+  }
+  // half a call, or nothing at all, is still a failure
+  const half = td(`${F}json action\n{"tool":"write","parameters":{"a`)
+  assert.match((await ask([half, unsaved])).error.message, /could not be saved/)
+  assert.equal((await ask([half, unsaved], { body: { stream: false } })).status, 502)
+  assert.equal((await ask([unsaved])).status, 502)
+})
+
+test("a generic error on a request over the context window is a 400", async () => {
+  const failed = [{ type: "start" }, { type: "error", errorText: "An error occurred." }]
+  const messages = [{ role: "user", content: "x".repeat(3_100_000) }]
+  for (const stream of [true, false]) {
+    const r = await ask(failed, { body: { stream, messages } })
+    assert.equal(r.status, 400)
+    assert.equal(r.error.code, "context_length_exceeded")
+  }
 })
 
 // An empty result used to be dropped, so the model never saw the call finish.
@@ -834,4 +924,184 @@ test("the oldest images are left out when the request would be too large", () =>
   const p = requestPayload({ model: "glm-5-4", messages }, PROJECT)
   assert.ok(Buffer.byteLength(JSON.stringify(p)) < 4_500_000)
   assert.deepEqual(p.messages.slice(1).map((m) => m.parts[1].type), ["text", "file", "file"])
+})
+
+// ---- the browser's cookie store ------------------------------------------------
+
+function chromeEncrypt(value, host, key, version = 24) {
+  const plain = version >= 24
+    ? Buffer.concat([createHash("sha256").update(host).digest(), Buffer.from(value)])
+    : Buffer.from(value)
+  const c = createCipheriv("aes-128-cbc", key, Buffer.alloc(16, 0x20))
+  return Buffer.concat([Buffer.from("v10"), c.update(plain), c.final()])
+}
+
+function chromeStore({ value, host = "editor.pascal.app", name = COOKIE_NAME, version = 24, key, updated = 100 }) {
+  const home = mkdtempSync(path.join(tmpdir(), "pascal-test-"))
+  const dir = path.join(home, "Library", "Application Support", "Google", "Chrome", "Default", "Network")
+  mkdirSync(dir, { recursive: true })
+  const db = new DatabaseSync(path.join(dir, "Cookies"))
+  db.exec("CREATE TABLE meta (key TEXT, value TEXT); CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, encrypted_value BLOB, expires_utc INTEGER, last_update_utc INTEGER);")
+  db.prepare("INSERT INTO meta VALUES ('version', ?)").run(String(version))
+  db.prepare("INSERT INTO cookies VALUES (?, ?, '', ?, ?, ?)").run(host, name, chromeEncrypt(value, host, key, version), 0, updated)
+  db.close()
+  return home
+}
+
+test("decryptCookie decrypts Chrome's v10 cookie with the host hash prefix", () => {
+  const key = pbkdf2Sync("test-password", "saltysalt", 1003, 16, "sha1")
+  const enc24 = chromeEncrypt("session-token-xyz", "editor.pascal.app", key, 24)
+  assert.equal(decryptCookie(enc24.toString("hex"), "editor.pascal.app", key, 24), "session-token-xyz")
+  const enc23 = chromeEncrypt("old-token", "editor.pascal.app", key, 23)
+  assert.equal(decryptCookie(enc23.toString("hex"), "editor.pascal.app", key, 23), "old-token")
+})
+
+test("browserSession reads Chrome's cookie store, verifies the sign-in and picks a project", async () => {
+  const key = pbkdf2Sync("test-password", "saltysalt", 1003, 16, "sha1")
+  const home = chromeStore({ value: COOKIE, key })
+  try {
+    const urls = []
+    const fetchImpl = async (url, init) => {
+      urls.push({ url, init })
+      if (url === `${SITE}/api/auth/get-session`) return jsonRes(200, { user: { id: "user_1", email: "biny@example.com", name: "biny" } })
+      if (url === `${SITE}/api/projects`) return jsonRes(200, { projects: [{ id: "project_a", name: "My house" }] })
+      throw new Error(`unexpected ${url}`)
+    }
+    const s = await browserSession(fetchImpl, { platform: "darwin", home, keyOf: () => key })
+    assert.equal(s.cookie, COOKIE)
+    assert.equal(s.projectId, "project_a")
+    assert.equal(s.projectName, "My house")
+    assert.equal(s.email, "biny@example.com")
+    assert.equal(s.browser, "Chrome")
+    assert.equal(urls[0].init.headers.cookie, `${COOKIE_NAME}=${COOKIE}`)
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test("browserSession creates a project when the browser account has none", async () => {
+  const key = pbkdf2Sync("test-password", "saltysalt", 1003, 16, "sha1")
+  const home = chromeStore({ value: COOKIE, key })
+  try {
+    let created = null
+    const fetchImpl = async (url, init) => {
+      if (url === `${SITE}/api/auth/get-session`) return jsonRes(200, { user: { email: "biny@example.com" } })
+      if (url === `${SITE}/api/projects`) {
+        if (init?.method === "POST") {
+          created = { body: JSON.parse(init.body), headers: init.headers }
+          return jsonRes(201, { project: { id: "project_new", name: "Magpie" } })
+        }
+        return jsonRes(200, { projects: [] })
+      }
+      throw new Error(`unexpected ${url}`)
+    }
+    const s = await browserSession(fetchImpl, { platform: "darwin", home, keyOf: () => key })
+    assert.equal(s.projectId, "project_new")
+    assert.equal(s.projectName, "Magpie")
+    assert.equal(created.body.name, "Magpie")
+    assert.equal(created.headers.origin, SITE)
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test("the browser sign-in method imports the account without prompts", async () => {
+  const key = pbkdf2Sync("test-password", "saltysalt", 1003, 16, "sha1")
+  const home = chromeStore({ value: COOKIE, key })
+  try {
+    const fetchImpl = async (url) => {
+      if (url === `${SITE}/api/auth/get-session`) return jsonRes(200, { user: { email: "biny@example.com" } })
+      if (url === `${SITE}/api/projects`) return jsonRes(200, { projects: [{ id: PROJECT, name: "Untitled project" }] })
+      throw new Error(`unexpected ${url}`)
+    }
+    const plugin = createPlugin({ fetchImpl, browser: { platform: "darwin", home, keyOf: () => key } })
+    const method = plugin.auth.methods[0]
+    assert.equal(method.keyless, true)
+    assert.equal(method.prompts, undefined)
+    const r = await method.authorize({})
+    assert.equal(r.type, "success")
+    assert.equal(r.key, COOKIE)
+    assert.equal(r.metadata.projectId, PROJECT)
+    assert.equal(r.metadata.email, "biny@example.com")
+    assert.equal(r.metadata.browser, "Chrome")
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test("a stale cookie is read again from the browser, saved and the request retried once", async () => {
+  const key = pbkdf2Sync("test-password", "saltysalt", 1003, 16, "sha1")
+  const FRESH = "fresh-session-token-xyz"
+  const home = chromeStore({ value: FRESH, key })
+  try {
+    let saved = null
+    const client = { auth: { set: async (opts) => { saved = opts; return { data: true } } } }
+    let chats = 0
+    const fetchImpl = async (url, init) => {
+      if (url === `${SITE}/api/auth/get-session`) return jsonRes(200, { user: { email: "biny@example.com" } })
+      if (url === `${SITE}/api/projects`) return jsonRes(200, { projects: [{ id: PROJECT, name: "Untitled project" }] })
+      if (url.startsWith(`${SITE}/api/scenes/`)) return jsonRes(200, { graph: { nodes: {} } })
+      if (url === CHAT) {
+        chats++
+        if (init.headers.cookie !== `${COOKIE_NAME}=${FRESH}`) return jsonRes(401, { error: "unauthorized" })
+        return sseRes(sse([{ type: "text-delta", delta: "ok" }, { type: "data-invocation-summary", data: { finishReason: "stop" } }, "[DONE]"]))
+      }
+      throw new Error(`unexpected ${url}`)
+    }
+    const plugin = createPlugin({ fetchImpl, client, browser: { platform: "darwin", home, keyOf: () => key } })
+    const loaded = await plugin.auth.loader(async () => ({ ...AUTH, key: "old-stale-cookie" }))
+    const res = await loaded.fetch("http://ignored/api/ai/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "deepseek-v4-1-flash", messages: [{ role: "user", content: "hi" }] }),
+    })
+    assert.equal(res.status, 200)
+    assert.equal(chats, 2)
+    assert.ok(saved)
+    assert.equal(saved.path.id, "pascal-web")
+    assert.equal(saved.body.key, FRESH)
+    assert.equal(saved.body.metadata.projectId, PROJECT)
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+// With two Pascal accounts, one's cookie used to be saved over the other's.
+test("a stale cookie is only replaced by the same account's sign-in", async () => {
+  const key = pbkdf2Sync("test-password", "saltysalt", 1003, 16, "sha1")
+  const home = chromeStore({ value: "fresh", key })
+  try {
+    const renew = async (metadata, projects = [{ id: "project_other" }]) => {
+      const saved = []
+      const posts = []
+      const fetchImpl = async (url, init) => {
+        if (init?.method === "POST" && url !== CHAT) posts.push(url)
+        if (url === `${SITE}/api/auth/get-session`) return jsonRes(200, { user: { id: "user_1", email: "one@example.com" } })
+        if (url === `${SITE}/api/projects`) return jsonRes(200, { projects })
+        if (url === CHAT && init.headers.cookie.endsWith("=fresh")) return sseRes(sse([td("ok"), DONE]))
+        return jsonRes(401, {})
+      }
+      const client = { auth: { set: async (o) => void saved.push(o.body) } }
+      const plugin = createPlugin({ fetchImpl, client, browser: { platform: "darwin", home, keyOf: () => key } })
+      const loaded = await plugin.auth.loader(async () => ({ type: "api", key: "stale", metadata }))
+      const res = await loaded.fetch("http://ignored", { body: JSON.stringify({ model: "glm-5-4", tools: WRITE, messages: [{ role: "user", content: "hi" }] }) })
+      return { status: res.status, saved, posts }
+    }
+    for (const metadata of [
+      { projectId: PROJECT, email: "two@example.com" },
+      { projectId: PROJECT, email: "Untitled project" },
+      { projectId: PROJECT, email: "one@example.com", userId: "user_2" },
+    ]) {
+      const r = await renew(metadata, [])
+      assert.equal(r.status, 401)
+      assert.deepEqual(r.saved, [])
+      assert.deepEqual(r.posts, []) // no project made in the other account
+    }
+    assert.equal((await renew({ projectId: PROJECT, email: "One@example.com" })).status, 200)
+    // a pasted account is known by its project, and keeps its name
+    const pasted = await renew({ projectId: PROJECT, email: "My label", extra: 1 }, [{ id: PROJECT, name: "House" }])
+    assert.equal(pasted.status, 200)
+    assert.deepEqual(pasted.saved[0].metadata, { projectId: PROJECT, email: "My label", extra: 1, projectName: "House", userId: "user_1", browser: "Chrome" })
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
 })
