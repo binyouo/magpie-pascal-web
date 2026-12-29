@@ -4,8 +4,12 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { createCipheriv, createHash, pbkdf2Sync } from "node:crypto"
-import { DatabaseSync } from "node:sqlite"
+import { execFileSync } from "node:child_process"
 import { PascalWebPlugin, _internal } from "./index.mjs"
+
+// Node 20 has no node:sqlite; there the plugin, and these tests, use the
+// sqlite3 command.
+const { DatabaseSync } = await import("node:sqlite").catch(() => ({}))
 
 const { createPlugin, COOKIE_NAME, modelRows, cleanCookie, cookieHeader, decryptCookie, browserCookieCandidates, browserSession, toUiMessages, requestPayload, defuseUrls, restoreUrls, sceneSummary, fetchSceneHint, NO_TOOLS_NOTE, NO_BUILTIN_TOOLS_NOTE, toolsOf, toolInstruction, parseToolCalls, openaiCompletion, eventsOf, summarize, MODELS, SITE, CHAT } = _internal
 
@@ -940,11 +944,17 @@ function chromeStore({ value, host = "editor.pascal.app", name = COOKIE_NAME, ve
   const home = mkdtempSync(path.join(tmpdir(), "pascal-test-"))
   const dir = path.join(home, "Library", "Application Support", "Google", "Chrome", "Default", "Network")
   mkdirSync(dir, { recursive: true })
-  const db = new DatabaseSync(path.join(dir, "Cookies"))
-  db.exec("CREATE TABLE meta (key TEXT, value TEXT); CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, encrypted_value BLOB, expires_utc INTEGER, last_update_utc INTEGER);")
-  db.prepare("INSERT INTO meta VALUES ('version', ?)").run(String(version))
-  db.prepare("INSERT INTO cookies VALUES (?, ?, '', ?, ?, ?)").run(host, name, chromeEncrypt(value, host, key, version), 0, updated)
-  db.close()
+  const file = path.join(dir, "Cookies")
+  const enc = chromeEncrypt(value, host, key, version).toString("hex")
+  const sql = `CREATE TABLE meta (key TEXT, value TEXT);
+    CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, encrypted_value BLOB, expires_utc INTEGER, last_update_utc INTEGER);
+    INSERT INTO meta VALUES ('version', '${version}');
+    INSERT INTO cookies VALUES ('${host}', '${name}', '', X'${enc}', 0, ${updated});`
+  if (DatabaseSync) {
+    const db = new DatabaseSync(file)
+    db.exec(sql)
+    db.close()
+  } else execFileSync("sqlite3", [file, sql])
   return home
 }
 
